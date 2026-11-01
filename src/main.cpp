@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <util/atomic.h>
 
 // Continue and Last Bit
 #define CONTINUE 128 // Command continuation Bit
@@ -117,13 +118,6 @@ void pcf_init()
   }
 }
 
-/*struct
-{
-  uint8_t ch;
-  uint8_t display;
-  uint8_t dp;
-} display[8] = {0};*/
-
 const uint8_t seven_gbdfdpeac[] =
     {
         0x88, // 0
@@ -230,8 +224,13 @@ volatile uint32_t volts = 0;
 #define DEFAULT_LIMIT_VOLTS 3100
 volatile uint16_t limit_volts = DEFAULT_LIMIT_VOLTS;
 
-volatile uint32_t accumulated_amps = 0;
-volatile uint32_t accumulated_watts = 0;
+// Timer2 runs in phase-correct PWM mode (set by the Arduino core, it also drives analogWrite on pin 3),
+// so it overflows every 510 ticks * 64 / 16 MHz = 2.04 ms. A new amps sample is taken every 16 overflows.
+#define SAMPLE_PERIOD_US (16UL * 510UL * 64UL / (F_CPU / 1000000UL))
+#define US_PER_HOUR 3600000000ULL
+
+volatile uint64_t accumulated_amps = 0;  // mA, summed per sample
+volatile uint64_t accumulated_watts = 0; // uW, summed per sample
 volatile uint32_t accumulated_samples = 0;
 
 volatile uint32_t starting_millis = 0;
@@ -300,15 +299,45 @@ void screen_transitionTo(UxScreen t);
 static uint32_t pop_on_off_millis = 0;
 static uint32_t pop_no_vlim_millis = 0;
 
-/*
-    uint32_t elapsed = millis() - starting_millis;
-    elapsed /= 1000; // ms -> s
-    elapsed /= 60; // s -> min
-    elapsed /= 60; // min -> h
+uint32_t get_mah(void)
+{
+  uint64_t acc;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { acc = accumulated_amps; }
+  return acc * SAMPLE_PERIOD_US / US_PER_HOUR;
+}
 
-    uint32_t ah = accumulated_amps / elapsed;
-    snprintf(buffer, sizeof(buffer), "%.6ldAH", ah);
-*/
+uint32_t get_mwh(void)
+{
+  uint64_t acc;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) { acc = accumulated_watts; }
+  return (acc / 1000) * SAMPLE_PERIOD_US / US_PER_HOUR;
+}
+
+void reset_accumulators(void)
+{
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+  {
+    accumulated_amps = 0;
+    accumulated_watts = 0;
+    accumulated_samples = 0;
+  }
+}
+
+// Shows a milli-unit value in 4 digits, moving the decimal point to keep as much resolution as possible
+void screen_print_milli(uint32_t milli, const char *suffix)
+{
+  uint8_t dp = 0;
+  while ((milli > 9999) && (dp < 3)) {
+    milli /= 10;
+    dp++;
+  }
+  if (milli > 9999)
+    milli = 9999;
+
+  snprintf(screen_buffer, sizeof(screen_buffer), "%04u%s", (uint16_t)milli, suffix);
+  for (byte i = 0; i < 4; i++)
+    screen_dp[i] = (i == dp);
+}
 
 void ms_to_hms(uint32_t ms, uint16_t *h, uint16_t *m, uint16_t *s)
 {
@@ -480,29 +509,37 @@ Screens_t Screens[] =
   { UxScreen::MWH_ONLY,
     [](Buttons b) {
       if (b == Buttons::OK)
-        screen_transitionTo(UxScreen::VOLT_LIM);
-      else if (b == Buttons::ESC) {
-        accumulated_amps = 0;
-        accumulated_watts = 0;
-        accumulated_samples = 0;
-      }
+        screen_transitionTo(UxScreen::MAH_ONLY);
+      else if (b == Buttons::ESC)
+        reset_accumulators();
     },
     []() {
       static uint32_t last_millis = 0;
       if (millis() - last_millis > 150) {
+        uint32_t mwh = get_mwh();
 
-#define DT_SEC   (16384/(1000*1000)) //0.016384
-#define K_WH     (DT_SEC / 3600.0)
+        screen_print_milli(mwh, "WWH");
+        screen_dp[7] = enabled;
 
-        uint32_t wh = accumulated_watts * 16384;
-        wh /= 1000;
-        wh *= accumulated_samples;
-        wh /= 1000; // pasar mWh a Wh
-        wh /= 3600UL;
+        last_millis = millis();
+      }
+    },
+    nullptr,
+    nullptr },
+  /* ************************************************************************************************** */
+  { UxScreen::MAH_ONLY,
+    [](Buttons b) {
+      if (b == Buttons::OK)
+        screen_transitionTo(UxScreen::VOLT_LIM);
+      else if (b == Buttons::ESC)
+        reset_accumulators();
+    },
+    []() {
+      static uint32_t last_millis = 0;
+      if (millis() - last_millis > 150) {
+        uint32_t mah = get_mah();
 
-        Serial.print("Wh: "); Serial.println(wh);
-        snprintf(screen_buffer, sizeof(screen_buffer), "%.4dWWH", (uint16_t)wh);
-        screen_dp[0] = (wh > 999) ? 1 : 0;
+        screen_print_milli(mah, "  AH");
         screen_dp[7] = enabled;
 
         last_millis = millis();
@@ -650,7 +687,7 @@ ISR(TIMER2_OVF_vect)
     if (enabled)
     {
       accumulated_amps += amps;
-      accumulated_watts += (amps*volts/1000);
+      accumulated_watts += amps * volts; // mA * mV = uW
       accumulated_samples++;
     }
 
@@ -673,7 +710,7 @@ ISR(TIMER2_OVF_vect)
     sample += analogRead(Shunt_Pin);
   }
 
-  if (sampling_step++ == 16)
+  if (++sampling_step == 16)
   {
     sampling_step = 0;
   }
