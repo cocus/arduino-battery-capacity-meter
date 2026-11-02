@@ -399,14 +399,6 @@ Screens_t Screens[] =
 
         last_millis = millis();
       }
-
-      if ((volts < limit_volts) && enabled) {
-        final_amps = amps;
-        final_volts = volts;
-        enabled = false;
-        needToUpdatePwm = true;
-        screen_transitionTo(UxScreen::FINISHED);
-      }
     },
     nullptr,
     nullptr },
@@ -839,9 +831,21 @@ void setup()
   screen_transitionTo(UxScreen::DEFAULT_SCREEN);
 }
 
+void check_cutoff(void)
+{
+  if ((volts < limit_volts) && enabled) {
+    final_amps = amps;
+    final_volts = volts;
+    enabled = false;
+    needToUpdatePwm = true;
+    screen_transitionTo(UxScreen::FINISHED);
+  }
+}
+
 void loop()
 {
   simulateLongPress();
+  check_cutoff();
   screen_loop();
 
   if (Serial.available())
